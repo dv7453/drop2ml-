@@ -14,8 +14,15 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.neural_network import MLPClassifier
 from sklearn.metrics import accuracy_score, f1_score, classification_report, ConfusionMatrixDisplay
 import utils
+import utils_subprocess
+import utils_log
+import utils_db
 import io
 import joblib
+import time
+from datetime import datetime
+import os
+import json
 
 # Suppress warnings for cleaner output
 warnings.filterwarnings('ignore')
@@ -112,9 +119,9 @@ def create_scatter_matrix(df):
     plt.suptitle('Scatter Matrix Plot', y=0.95)
     return plt.gcf()
 
-def train_model(df, target_column, model_type):
+def start_training_job(df, target_column, model_type):
     """
-    Train a machine learning model on the data.
+    Start a subprocess-based training job.
     
     Args:
         df (pd.DataFrame): Input dataframe
@@ -122,55 +129,262 @@ def train_model(df, target_column, model_type):
         model_type (str): Type of model to train
         
     Returns:
-        tuple: (model, metrics, confusion_matrix_fig)
+        str: Job ID
     """
+    # Generate unique job ID
+    job_id = f"train_{int(time.time())}_{model_type.lower()}"
+    
     try:
-        # Preprocess data
-        with st.spinner("Preprocessing data..."):
-            X, y, transformer, label_encoder, numeric_cols, cat_cols = utils.preprocess_features(df, target_column)
-            X_train, X_test, y_train, y_test = utils.split_data(X, y)
+        # Initialize database if it doesn't exist
+        utils_db.init_db()
         
-        # Initialize model
-        if model_type == "RandomForest":
-            model = RandomForestClassifier(random_state=42)
-        elif model_type == "MLP":
-            model = MLPClassifier(hidden_layer_sizes=(100,), max_iter=200, random_state=42)
-        else:
-            raise ValueError(f"Unknown model type: {model_type}")
+        # Start subprocess
+        process, config_file = utils_subprocess.start_training_subprocess(
+            job_id, df, target_column, model_type
+        )
         
-        # Train model
-        with st.spinner(f"Training {model_type} model..."):
-            model.fit(X_train, y_train)
+        # Record job in database
+        utils_db.upsert_job(
+            job_id=job_id,
+            status='running',
+            model_type=model_type,
+            target_column=target_column,
+            start_time=datetime.now().isoformat(),
+            data_shape=df.shape
+        )
         
-        # Make predictions
-        y_pred = model.predict(X_test)
-        
-        # Calculate metrics
-        accuracy = accuracy_score(y_test, y_pred)
-        f1 = f1_score(y_test, y_pred, average='macro')
-        report = classification_report(y_test, y_pred)
-        
-        # Create confusion matrix
-        fig, ax = plt.subplots(figsize=(8, 6))
-        ConfusionMatrixDisplay.from_estimator(model, X_test, y_test, ax=ax, cmap='Blues')
-        ax.set_title(f'Confusion Matrix - {model_type}')
-        
-        # Save model
-        utils.ensure_models_dir()
-        model_path = 'models/best_model.pkl'
-        utils.save_model(model, transformer, label_encoder, model_path)
-        
-        metrics = {
-            'accuracy': accuracy,
-            'f1_score': f1,
-            'classification_report': report
-        }
-        
-        return model, metrics, fig, model_path
+        return job_id
         
     except Exception as e:
-        st.error(f"Error during model training: {str(e)}")
-        return None, None, None, None
+        # Record failed job
+        utils_db.upsert_job(
+            job_id=job_id,
+            status='failed',
+            model_type=model_type,
+            target_column=target_column,
+            error=str(e),
+            data_shape=df.shape
+        )
+        raise e
+
+
+def display_job_status(job_id):
+    """
+    Display the status of a training job with real-time updates.
+    
+    Args:
+        job_id (str): Job identifier
+    """
+    # Try to get status from JSON file first, then database
+    status = get_job_status_from_file(job_id)
+    if not status:
+        status = utils_db.get_job(job_id)
+    
+    if status is None:
+        st.error("Job status not found")
+        return
+    
+    # Display job header
+    st.subheader(f"🚀 Training Job: {job_id}")
+    
+    # Status indicator with process info
+    process_info = utils_subprocess.get_job_process_info(job_id)
+    
+    if status.get('status') == 'running':
+        st.info("🏃 Job is currently running...")
+        if process_info:
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.text(f"PID: {process_info['pid']}")
+            with col2:
+                st.text(f"CPU: {process_info['cpu_percent']:.1f}%")
+            with col3:
+                st.text(f"Memory: {process_info['memory_mb']:.1f} MB")
+    elif status.get('status') == 'completed':
+        st.success("✅ Job completed successfully!")
+    elif status.get('status') == 'failed':
+        st.error("❌ Job failed")
+    elif status.get('status') == 'cancelled':
+        st.warning("⚠️ Job was cancelled")
+    
+    # Progress bar
+    if status.get('progress') is not None:
+        progress = status['progress'] / 100.0
+        st.progress(progress)
+        st.text(f"Progress: {status['progress']}%")
+    
+    # Current message
+    if status.get('message'):
+        st.text(f"Status: {status['message']}")
+    
+    # Time information
+    col1, col2 = st.columns(2)
+    with col1:
+        st.text(f"Started: {status.get('start_time', 'N/A')}")
+    with col2:
+        if status.get('end_time'):
+            st.text(f"Ended: {status['end_time']}")
+    
+    # Cancel button for running jobs
+    if status.get('status') == 'running':
+        if st.button(f"❌ Cancel Job {job_id}", type="secondary"):
+            if utils_subprocess.cancel_job(job_id):
+                st.success("Cancellation signal sent!")
+                st.rerun()
+            else:
+                st.error("Failed to cancel job")
+    
+    # Show error if failed
+    if status.get('status') == 'failed' and status.get('error'):
+        st.error(f"Error: {status['error']}")
+    
+    # Show metrics if completed
+    if status.get('status') == 'completed' and status.get('metrics'):
+        metrics = status['metrics']
+        
+        st.subheader("📊 Model Performance")
+        col1, col2 = st.columns(2)
+        with col1:
+            st.metric("Accuracy", f"{metrics['accuracy']:.3f}")
+        with col2:
+            st.metric("F1 Score (Macro)", f"{metrics['f1_score']:.3f}")
+        
+        # Classification report
+        with st.expander("📋 Detailed Classification Report"):
+            st.json(metrics['classification_report'])
+        
+        # Model download
+        if status.get('model_path') and os.path.exists(status['model_path']):
+            st.subheader("💾 Download Trained Model")
+            
+            try:
+                with open(status['model_path'], 'rb') as f:
+                    model_bytes = f.read()
+                
+                st.download_button(
+                    label="📥 Download Model",
+                    data=model_bytes,
+                    file_name=f"{job_id}_model.pkl",
+                    mime="application/octet-stream",
+                    help="Download the trained model for use in production"
+                )
+                
+                st.info("💡 The downloaded model includes the preprocessing pipeline and can be used to make predictions on new data.")
+                
+            except Exception as e:
+                st.error(f"Error preparing model download: {str(e)}")
+
+
+def get_job_status_from_file(job_id):
+    """
+    Get job status from JSON status file.
+    
+    Args:
+        job_id (str): Job identifier
+        
+    Returns:
+        dict: Job status or None
+    """
+    status_file = f"models/jobs/{job_id}.json"
+    
+    if os.path.exists(status_file):
+        try:
+            with open(status_file, 'r') as f:
+                return json.load(f)
+        except Exception:
+            return None
+    
+    return None
+
+
+def display_active_jobs():
+    """Display a summary of all active training jobs."""
+    active_jobs = utils_subprocess.get_active_subprocess_jobs()
+    
+    if active_jobs:
+        st.sidebar.subheader("🔄 Active Jobs")
+        
+        for job_id in active_jobs:
+            status = get_job_status_from_file(job_id)
+            if status:
+                status_icon = "🏃" if status.get('status') == 'running' else "⏸️"
+                progress = status.get('progress', 0)
+                st.sidebar.text(f"{status_icon} {job_id[:15]}... ({progress}%)")
+    
+    # Show recent jobs from database
+    recent_jobs = utils_db.get_jobs(limit=5)
+    if recent_jobs:
+        st.sidebar.subheader("📋 Recent Jobs")
+        for job in recent_jobs:
+            status_icon = {
+                'running': '🏃',
+                'completed': '✅', 
+                'failed': '❌',
+                'cancelled': '⚠️'
+            }.get(job['status'], '❓')
+            st.sidebar.text(f"{status_icon} {job['job_id'][:15]}...")
+    
+    # Cleanup old jobs periodically
+    if st.sidebar.button("🧹 Cleanup Old Jobs"):
+        cleaned_files = 0
+        cleaned_db = utils_db.cleanup_old_jobs()
+        
+        # Also cleanup temp files
+        jobs_dir = "models/jobs"
+        if os.path.exists(jobs_dir):
+            for filename in os.listdir(jobs_dir):
+                if filename.endswith(('_data.csv', '_config.json', '_checkpoint.pkl')):
+                    try:
+                        filepath = os.path.join(jobs_dir, filename)
+                        file_age = time.time() - os.path.getmtime(filepath)
+                        if file_age > 24 * 3600:  # 24 hours
+                            os.remove(filepath)
+                            cleaned_files += 1
+                    except Exception:
+                        pass
+        
+        st.sidebar.success(f"Cleaned {cleaned_db} DB records, {cleaned_files} temp files!")
+
+
+def display_job_logs(job_id):
+    """
+    Display real-time logs for a training job.
+    
+    Args:
+        job_id (str): Job identifier
+    """
+    st.subheader("📜 Training Logs")
+    
+    log_file = f"models/jobs/{job_id}.log"
+    
+    # Log statistics
+    log_stats = utils_log.get_log_stats(log_file)
+    
+    if log_stats['exists']:
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            st.text(f"Size: {log_stats['size_mb']:.2f} MB")
+        with col2:
+            st.text(f"Lines: {log_stats['line_count']}")
+        with col3:
+            if log_stats['last_modified']:
+                mod_time = datetime.fromtimestamp(log_stats['last_modified'])
+                st.text(f"Updated: {mod_time.strftime('%H:%M:%S')}")
+    
+    # Log container
+    log_container = st.container()
+    
+    with log_container:
+        logs = utils_log.tail_file(log_file, n_lines=30)
+        
+        if logs:
+            st.code(logs, language="text")
+        else:
+            st.text("No logs available yet...")
+    
+    # Auto-refresh option
+    if st.button("🔄 Refresh Logs"):
+        st.rerun()
 
 def main():
     """Main application function."""
@@ -235,11 +449,14 @@ def main():
             # Training Section in Sidebar
             st.sidebar.header("🤖 Model Training")
             
-            # Initialize session state for training
-            if 'training_complete' not in st.session_state:
-                st.session_state.training_complete = False
-            if 'trained_model' not in st.session_state:
-                st.session_state.trained_model = None
+            # Initialize session state for training jobs
+            if 'current_job_id' not in st.session_state:
+                st.session_state.current_job_id = None
+            if 'job_history' not in st.session_state:
+                st.session_state.job_history = []
+            
+            # Display active jobs
+            display_active_jobs()
             
             # Model selection
             model_type = st.sidebar.selectbox(
@@ -249,7 +466,7 @@ def main():
             )
             
             # Train button
-            if st.sidebar.button("🚀 Train Model", type="primary"):
+            if st.sidebar.button("🚀 Start Background Training", type="primary"):
                 if target_column:
                     try:
                         # Check if target has enough unique values
@@ -259,67 +476,49 @@ def main():
                         elif len(df) < 10:
                             st.error("Dataset must have at least 10 rows for training.")
                         else:
-                            # Train the model
-                            model, metrics, cm_fig, model_path = train_model(df, target_column, model_type)
-                            
-                            if model is not None and metrics is not None:
-                                st.session_state.training_complete = True
-                                st.session_state.trained_model = {
-                                    'model': model,
-                                    'metrics': metrics,
-                                    'confusion_matrix': cm_fig,
-                                    'model_path': model_path,
-                                    'model_type': model_type
-                                }
-                                st.success(f"✅ {model_type} model trained successfully!")
-                                st.rerun()
+                            # Start background training job
+                            job_id = start_training_job(df, target_column, model_type)
+                            st.session_state.current_job_id = job_id
+                            st.session_state.job_history.append(job_id)
+                            st.success(f"🚀 Started training job: {job_id}")
+                            st.rerun()
                     except Exception as e:
-                        st.error(f"Error during training: {str(e)}")
+                        st.error(f"Error starting training job: {str(e)}")
                 else:
                     st.error("Please select a target column first.")
             
-            # Display training results
-            if st.session_state.training_complete and st.session_state.trained_model:
-                st.subheader("🎯 Model Performance")
+            # Job selection dropdown for viewing results
+            if st.session_state.job_history:
+                st.sidebar.subheader("📋 Job History")
+                selected_job = st.sidebar.selectbox(
+                    "Select job to view:",
+                    options=st.session_state.job_history,
+                    index=len(st.session_state.job_history) - 1 if st.session_state.job_history else 0,
+                    help="Select a training job to view its status and results"
+                )
                 
-                trained_data = st.session_state.trained_model
-                metrics = trained_data['metrics']
-                
-                # Display metrics
-                col1, col2 = st.columns(2)
-                with col1:
-                    st.metric("Accuracy", f"{metrics['accuracy']:.3f}")
-                with col2:
-                    st.metric("F1 Score (Macro)", f"{metrics['f1_score']:.3f}")
-                
-                # Classification report
-                st.subheader("📊 Classification Report")
-                st.text(metrics['classification_report'])
-                
-                # Confusion matrix
-                st.subheader("🔍 Confusion Matrix")
-                st.pyplot(trained_data['confusion_matrix'])
-                plt.close(trained_data['confusion_matrix'])
-                
-                # Model download
-                st.subheader("💾 Download Trained Model")
-                
-                try:
-                    with open(trained_data['model_path'], 'rb') as f:
-                        model_bytes = f.read()
+                if selected_job:
+                    st.session_state.current_job_id = selected_job
+            
+            # Auto-refresh for active jobs
+            if st.session_state.current_job_id:
+                job_status = get_job_status_from_file(st.session_state.current_job_id)
+                if job_status and job_status.get('status') == 'running':
+                    # Manual refresh button for running jobs
+                    if st.sidebar.button("🔄 Refresh Status"):
+                        st.rerun()
                     
-                    st.download_button(
-                        label="📥 Download Model",
-                        data=model_bytes,
-                        file_name=f"{trained_data['model_type'].lower()}_model.pkl",
-                        mime="application/octet-stream",
-                        help="Download the trained model for use in production"
-                    )
-                    
-                    st.info("💡 The downloaded model includes the preprocessing pipeline and can be used to make predictions on new data.")
-                    
-                except Exception as e:
-                    st.error(f"Error preparing model download: {str(e)}")
+                    # Show auto-refresh info
+                    st.sidebar.info("💡 Click 'Refresh Status' to update job progress")
+            
+            # Display current job status and results
+            if st.session_state.current_job_id:
+                st.markdown("---")
+                display_job_status(st.session_state.current_job_id)
+                
+                # Show logs in an expander
+                with st.expander("� View Training Logs", expanded=False):
+                    display_job_logs(st.session_state.current_job_id)
             
             # Numeric columns analysis
             numeric_columns = df.select_dtypes(include=[np.number]).columns.tolist()
