@@ -17,6 +17,7 @@ import utils
 import utils_subprocess
 import utils_log
 import utils_db
+import notebook_generator
 import io
 import joblib
 import time
@@ -253,26 +254,113 @@ def display_job_status(job_id):
         with st.expander("📋 Detailed Classification Report"):
             st.json(metrics['classification_report'])
         
-        # Model download
+        # Model download and notebook export
         if status.get('model_path') and os.path.exists(status['model_path']):
-            st.subheader("💾 Download Trained Model")
+            st.subheader("💾 Download Trained Model & Notebook")
             
-            try:
-                with open(status['model_path'], 'rb') as f:
-                    model_bytes = f.read()
-                
-                st.download_button(
-                    label="📥 Download Model",
-                    data=model_bytes,
-                    file_name=f"{job_id}_model.pkl",
-                    mime="application/octet-stream",
-                    help="Download the trained model for use in production"
-                )
-                
-                st.info("💡 The downloaded model includes the preprocessing pipeline and can be used to make predictions on new data.")
-                
-            except Exception as e:
-                st.error(f"Error preparing model download: {str(e)}")
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                st.write("**Model File**")
+                try:
+                    with open(status['model_path'], 'rb') as f:
+                        model_bytes = f.read()
+                    
+                    st.download_button(
+                        label="📥 Download Model",
+                        data=model_bytes,
+                        file_name=f"{job_id}_model.pkl",
+                        mime="application/octet-stream",
+                        help="Download the trained model for use in production"
+                    )
+                    
+                except Exception as e:
+                    st.error(f"Error preparing model download: {str(e)}")
+            
+            with col2:
+                st.write("**Jupyter Notebook**")
+                try:
+                    # Generate notebook for this job
+                    notebook_path = generate_inference_notebook(job_id, status)
+                    
+                    if notebook_path and os.path.exists(notebook_path):
+                        with open(notebook_path, 'rb') as f:
+                            notebook_bytes = f.read()
+                        
+                        st.download_button(
+                            label="📓 Download Notebook",
+                            data=notebook_bytes,
+                            file_name=f"{job_id}_inference.ipynb",
+                            mime="application/octet-stream",
+                            help="Download Jupyter notebook with inference code"
+                        )
+                    else:
+                        st.error("Failed to generate notebook")
+                        
+                except Exception as e:
+                    st.error(f"Error generating notebook: {str(e)}")
+            
+            st.info("💡 The model file includes the preprocessing pipeline. The notebook contains ready-to-run inference code.")
+
+
+def generate_inference_notebook(job_id, status):
+    """
+    Generate a Jupyter notebook for model inference.
+    
+    Args:
+        job_id (str): Training job ID
+        status (dict): Job status information
+        
+    Returns:
+        str: Path to generated notebook or None if failed
+    """
+    try:
+        # Load the trained model to extract components
+        model_path = status.get('model_path')
+        if not model_path or not os.path.exists(model_path):
+            return None
+        
+        # Load model data
+        model_data = joblib.load(model_path)
+        
+        # Get training metadata
+        metadata = model_data.get('training_metadata', {})
+        target_column = metadata.get('target_column')
+        model_type = metadata.get('model_type')
+        
+        if not target_column:
+            return None
+        
+        # Find the original CSV file
+        csv_path = f"models/jobs/{job_id}_data.csv"
+        if not os.path.exists(csv_path):
+            return None
+        
+        # Create artifact files for notebook
+        artifacts = notebook_generator.create_model_artifacts(
+            job_id, model_data, csv_path, target_column
+        )
+        
+        # Generate notebook
+        notebook_path = f"models/jobs/{job_id}_inference.ipynb"
+        
+        notebook_generator.generate_notebook(
+            csv_path=csv_path,
+            target_column=target_column,
+            transformer_path=artifacts['transformer_path'],
+            model_path=artifacts['model_path'],
+            label_encoder_path=artifacts['label_encoder_path'],
+            output_path=notebook_path,
+            job_id=job_id,
+            model_type=model_type,
+            metrics=status.get('metrics')
+        )
+        
+        return notebook_path
+        
+    except Exception as e:
+        print(f"Error generating notebook: {e}")
+        return None
 
 
 def get_job_status_from_file(job_id):
