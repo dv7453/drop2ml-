@@ -10,6 +10,12 @@ import seaborn as sns
 import numpy as np
 from pandas.plotting import scatter_matrix
 import warnings
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.neural_network import MLPClassifier
+from sklearn.metrics import accuracy_score, f1_score, classification_report, ConfusionMatrixDisplay
+import utils
+import io
+import joblib
 
 # Suppress warnings for cleaner output
 warnings.filterwarnings('ignore')
@@ -106,6 +112,66 @@ def create_scatter_matrix(df):
     plt.suptitle('Scatter Matrix Plot', y=0.95)
     return plt.gcf()
 
+def train_model(df, target_column, model_type):
+    """
+    Train a machine learning model on the data.
+    
+    Args:
+        df (pd.DataFrame): Input dataframe
+        target_column (str): Target column name
+        model_type (str): Type of model to train
+        
+    Returns:
+        tuple: (model, metrics, confusion_matrix_fig)
+    """
+    try:
+        # Preprocess data
+        with st.spinner("Preprocessing data..."):
+            X, y, transformer, label_encoder, numeric_cols, cat_cols = utils.preprocess_features(df, target_column)
+            X_train, X_test, y_train, y_test = utils.split_data(X, y)
+        
+        # Initialize model
+        if model_type == "RandomForest":
+            model = RandomForestClassifier(random_state=42)
+        elif model_type == "MLP":
+            model = MLPClassifier(hidden_layer_sizes=(100,), max_iter=200, random_state=42)
+        else:
+            raise ValueError(f"Unknown model type: {model_type}")
+        
+        # Train model
+        with st.spinner(f"Training {model_type} model..."):
+            model.fit(X_train, y_train)
+        
+        # Make predictions
+        y_pred = model.predict(X_test)
+        
+        # Calculate metrics
+        accuracy = accuracy_score(y_test, y_pred)
+        f1 = f1_score(y_test, y_pred, average='macro')
+        report = classification_report(y_test, y_pred)
+        
+        # Create confusion matrix
+        fig, ax = plt.subplots(figsize=(8, 6))
+        ConfusionMatrixDisplay.from_estimator(model, X_test, y_test, ax=ax, cmap='Blues')
+        ax.set_title(f'Confusion Matrix - {model_type}')
+        
+        # Save model
+        utils.ensure_models_dir()
+        model_path = 'models/best_model.pkl'
+        utils.save_model(model, transformer, label_encoder, model_path)
+        
+        metrics = {
+            'accuracy': accuracy,
+            'f1_score': f1,
+            'classification_report': report
+        }
+        
+        return model, metrics, fig, model_path
+        
+    except Exception as e:
+        st.error(f"Error during model training: {str(e)}")
+        return None, None, None, None
+
 def main():
     """Main application function."""
     
@@ -165,6 +231,95 @@ def main():
                         st.metric("Max", f"{df[target_column].max():.2f}")
                 else:
                     st.write(f"**Unique values in {target_column}:** {df[target_column].nunique()}")
+            
+            # Training Section in Sidebar
+            st.sidebar.header("🤖 Model Training")
+            
+            # Initialize session state for training
+            if 'training_complete' not in st.session_state:
+                st.session_state.training_complete = False
+            if 'trained_model' not in st.session_state:
+                st.session_state.trained_model = None
+            
+            # Model selection
+            model_type = st.sidebar.selectbox(
+                "Choose Model:",
+                ["RandomForest", "MLP"],
+                help="Select the type of machine learning model to train"
+            )
+            
+            # Train button
+            if st.sidebar.button("🚀 Train Model", type="primary"):
+                if target_column:
+                    try:
+                        # Check if target has enough unique values
+                        unique_targets = df[target_column].nunique()
+                        if unique_targets < 2:
+                            st.error("Target column must have at least 2 unique values for classification.")
+                        elif len(df) < 10:
+                            st.error("Dataset must have at least 10 rows for training.")
+                        else:
+                            # Train the model
+                            model, metrics, cm_fig, model_path = train_model(df, target_column, model_type)
+                            
+                            if model is not None and metrics is not None:
+                                st.session_state.training_complete = True
+                                st.session_state.trained_model = {
+                                    'model': model,
+                                    'metrics': metrics,
+                                    'confusion_matrix': cm_fig,
+                                    'model_path': model_path,
+                                    'model_type': model_type
+                                }
+                                st.success(f"✅ {model_type} model trained successfully!")
+                                st.rerun()
+                    except Exception as e:
+                        st.error(f"Error during training: {str(e)}")
+                else:
+                    st.error("Please select a target column first.")
+            
+            # Display training results
+            if st.session_state.training_complete and st.session_state.trained_model:
+                st.subheader("🎯 Model Performance")
+                
+                trained_data = st.session_state.trained_model
+                metrics = trained_data['metrics']
+                
+                # Display metrics
+                col1, col2 = st.columns(2)
+                with col1:
+                    st.metric("Accuracy", f"{metrics['accuracy']:.3f}")
+                with col2:
+                    st.metric("F1 Score (Macro)", f"{metrics['f1_score']:.3f}")
+                
+                # Classification report
+                st.subheader("📊 Classification Report")
+                st.text(metrics['classification_report'])
+                
+                # Confusion matrix
+                st.subheader("🔍 Confusion Matrix")
+                st.pyplot(trained_data['confusion_matrix'])
+                plt.close(trained_data['confusion_matrix'])
+                
+                # Model download
+                st.subheader("💾 Download Trained Model")
+                
+                try:
+                    with open(trained_data['model_path'], 'rb') as f:
+                        model_bytes = f.read()
+                    
+                    st.download_button(
+                        label="📥 Download Model",
+                        data=model_bytes,
+                        file_name=f"{trained_data['model_type'].lower()}_model.pkl",
+                        mime="application/octet-stream",
+                        help="Download the trained model for use in production"
+                    )
+                    
+                    st.info("💡 The downloaded model includes the preprocessing pipeline and can be used to make predictions on new data.")
+                    
+                except Exception as e:
+                    st.error(f"Error preparing model download: {str(e)}")
             
             # Numeric columns analysis
             numeric_columns = df.select_dtypes(include=[np.number]).columns.tolist()
